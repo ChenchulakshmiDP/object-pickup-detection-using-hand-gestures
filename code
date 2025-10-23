@@ -1,0 +1,155 @@
+hand_detection.py
+
+import cv2
+import numpy as np
+def detect_hand(frame):
+ycrcb = cv2.cvtColor(frame, cv2.COLOR_BGR2YCrCb)
+lower_skin = np.array([0, 133, 77], dtype=np.uint8)
+upper_skin = np.array([255, 173, 127], dtype=np.uint8)
+mask = cv2.inRange(ycrcb, lower_skin, upper_skin)
+kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+mask = cv2.GaussianBlur(mask, (7, 7), 0)
+contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+finger_points = []  
+for cnt in contours:  
+    if cv2.contourArea(cnt) < 2000:  
+        continue  
+    hull_points = cv2.convexHull(cnt, returnPoints=True)  
+    for point in hull_points:  
+        cv2.circle(frame, tuple(point[0]), 5, (0, 255, 0), -1)  
+    defects_found = False  
+    local_fingers = []  
+    hull = cv2.convexHull(cnt, returnPoints=False)  
+    if hull is not None and len(hull) > 3:  
+        defects = cv2.convexityDefects(cnt, hull)  
+        if defects is not None:  
+            for i in range(defects.shape[0]):  
+                s, e, f, d = defects[i, 0]  
+                start = tuple(cnt[s][0])  
+                end = tuple(cnt[e][0])  
+                far = tuple(cnt[f][0])  
+                a = np.linalg.norm(np.array(end) - np.array(start))  
+                b = np.linalg.norm(np.array(far) - np.array(start))  
+                c = np.linalg.norm(np.array(end) - np.array(far))  
+                angle = np.arccos((b*2 + c2 - a*2) / (2*b*c)) if b*c != 0 else 0  
+                if angle < np.pi/2 and d > 10000:  
+                    local_fingers.append(start)  
+                    defects_found = True  
+                    cv2.circle(frame, start, 8, (255, 0, 0), -1)  
+                    cv2.line(frame, start, far, (0, 255, 255), 2)  
+                    cv2.line(frame, end, far, (0, 255, 255), 2)  
+                    cv2.circle(frame, far, 5, (0, 0, 255), -1)  
+    if not defects_found:  
+        M = cv2.moments(cnt)  
+        if M["m00"] != 0:  
+            cx = int(M["m10"] / M["m00"])  
+            cy = int(M["m01"] / M["m00"])  
+            local_fingers.append((cx, cy))  
+    finger_points.extend(local_fingers)  
+return finger_points, frame, len(finger_points)
+
+main_tracking.py
+
+import cv2
+import numpy as np
+from ultralytics import YOLO
+from deep_sort_realtime.deepsort_tracker import DeepSort
+from hand_detection import detect_hand  # <-- Import from separate file
+import time
+
+object_model = YOLO('yolov8m.pt')
+tracker = DeepSort(max_age=100)
+picked_objects = {}
+
+def is_finger_near_object(finger_pos, obj_box, threshold=30):
+x1, y1, x2, y2 = obj_box
+closest_x = np.clip(finger_pos[0], x1, x2)
+closest_y = np.clip(finger_pos[1], y1, y2)
+dist = np.sqrt((finger_pos[0] - closest_x) * 2 + (finger_pos[1] - closest_y) * 2)
+return dist < threshold
+
+def process_frame(frame):
+results = object_model(frame)
+detections_for_tracking = []
+for r in results[0].boxes.data.tolist():
+x1, y1, x2, y2, conf, cls = r
+label = object_model.names[int(cls)]
+if conf < 0.5:
+continue
+detections_for_tracking.append(([x1, y1, x2 - x1, y2 - y1], conf, label))
+
+tracks = tracker.update_tracks(detections_for_tracking, frame=frame)  
+  
+tracked_persons = []  
+tracked_objects = []  
+for track in tracks:  
+    if not track.is_confirmed():  
+        continue  
+    track_id = track.track_id  
+    bbox = track.to_tlbr()  
+    x1, y1, x2, y2 = bbox  
+    class_name = track.get_det_class()  
+    if class_name == "person":  
+        person_id = f"Person_{track_id}"  
+        tracked_persons.append((person_id, (x1, y1, x2, y2)))  
+        cv2.rectangle(frame, (int(x1), int(y1)), (int(x2), int(y2)), (255, 0, 0), 2)  
+        cv2.putText(frame, person_id, (int(x1), int(y1) - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 0, 0), 2)  
+    else:  
+        object_id = f"Object_{track_id}"  
+        tracked_objects.append((object_id, (x1, y1, x2, y2, class_name)))  
+  
+finger_points, frame, finger_count = detect_hand(frame)  
+print(f"Fingers detected: {finger_count}")  
+  
+for object_id, (x1, y1, x2, y2, label) in tracked_objects:  
+    object_picked = False  
+    picked_by_person = None  
+    for finger_pos in finger_points:  
+        if is_finger_near_object(finger_pos, (x1, y1, x2, y2)):  
+            object_picked = True  
+            break  
+    if object_picked:  
+        obj_cx, obj_cy = (x1 + x2) / 2, (y1 + y2) / 2  
+        min_dist = float('inf')  
+        for person_id, (px1, py1, px2, py2) in tracked_persons:  
+            person_cx, person_cy = (px1 + px2) / 2, (py1 + py2) / 2  
+            dist = np.sqrt((obj_cx - person_cx)*2 + (obj_cy - person_cy)*2)  
+            if dist < min_dist:  
+                min_dist = dist  
+                picked_by_person = person_id  
+        if object_id not in picked_objects:  
+            print(f"{picked_by_person} picked {object_id}")  
+        picked_objects[object_id] = picked_by_person  
+        cv2.rectangle(frame, (int(x1), int(y1)), (int(x2), int(y2)), (0, 255, 0), 2)  
+        cv2.putText(frame, f"{object_id} ({label})", (int(x1), int(y2) + 20), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)  
+    else:  
+        cv2.rectangle(frame, (int(x1), int(y1)), (int(x2), int(y2)), (0, 0, 255), 2)  
+        cv2.putText(frame, f"{object_id} ({label})", (int(x1), int(y2) + 20), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)  
+return frame
+
+def run_combined(video_source=0):
+cap = cv2.VideoCapture(video_source)
+fps_start, frame_count = time.time(), 0
+while True:
+ret, frame = cap.read()
+if not ret:
+break
+frame = cv2.flip(frame, 1)
+frame = process_frame(frame)
+frame_count += 1
+if frame_count % 10 == 0:
+fps = frame_count / (time.time() - fps_start)
+print(f"FPS: {fps:.2f}")
+cv2.imshow("Hand Gesture with object Detection", frame)
+if cv2.waitKey(1) & 0xFF == ord('q'):
+break
+cap.release()
+cv2.destroyAllWindows()
+print("\n--- Pickup Log ---")
+for obj_id, person_id in picked_objects.items():
+print(f"{person_id} picked {obj_id}")
+
+if name == "main":
+run_combined()
